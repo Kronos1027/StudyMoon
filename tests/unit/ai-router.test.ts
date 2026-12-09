@@ -94,6 +94,31 @@ describe("AI router", () => {
     expect(calls).toBe(1);
   });
 
+  it("does not retry or fall back after the shared request is aborted", async () => {
+    const controller = new AbortController();
+    let calls = 0;
+    const first: LLMProvider = {
+      ...ok("first", "unused"),
+      chat: async (request) => {
+        expect(request.signal).toBe(controller.signal);
+        calls++;
+        controller.abort(new Error("batch deadline"));
+        throw new Error("provider cancelled");
+      },
+    };
+    const second: LLMProvider = {
+      ...ok("second", "unused"),
+      chat: async () => {
+        calls++;
+        throw new Error("should not run");
+      },
+    };
+    await expect(routeLlm({ ...REQUEST, signal: controller.signal }, {
+      providers: [first, second], retries: 2,
+    })).rejects.toThrow("batch deadline");
+    expect(calls).toBe(1);
+  });
+
   it("throws when every provider fails", async () => {
     await expect(
       routeLlm(REQUEST, {

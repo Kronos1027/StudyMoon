@@ -42,6 +42,7 @@ export class GeminiProvider implements LLMProvider {
       `https://generativelanguage.googleapis.com/v1beta/models/${this.model}:generateContent`,
       {
         method: "POST",
+        signal: request.signal,
         headers: {
           "Content-Type": "application/json",
           "x-goog-api-key": this.apiKey,

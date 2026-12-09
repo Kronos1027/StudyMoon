@@ -46,9 +46,11 @@ async function callWithRetry(
     if (attempt > 0) {
       await sleep(300 * attempt * attempt);
     }
+    request.signal?.throwIfAborted();
     try {
       return await provider.chat(request);
     } catch (err) {
+      request.signal?.throwIfAborted();
       lastError = err;
       const status = (err as { status?: number }).status;
       // 429 opens the circuit immediately; no point retrying now.
@@ -81,6 +83,7 @@ export async function routeLlm(
     try {
       return await callWithRetry(provider, request, options.retries ?? 1);
     } catch (err) {
+      request.signal?.throwIfAborted();
       lastError = err;
       console.warn(
         `[ai/router] ${provider.name} falhou:`,

@@ -14,28 +14,33 @@ jobs:
   generate:
     runs-on: ubuntu-latest
     steps:
-      - name: Gerar lote 1 (2 tópicos x 5 questões)
+      - name: Gerar lote 1 (1 tópico x 2 questões)
         run: |
-          curl --fail-with-body --silent --show-error --retry 2 -X POST \
+          curl --fail-with-body --silent --show-error -X POST \
             -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
-            "${{ vars.APP_URL }}/api/cron/content?topics=2&perTopic=5" \
+            "${{ vars.APP_URL }}/api/cron/content?topics=1&perTopic=2" \
             --max-time 55 > batch1.json
           grep -q '"ok":true' batch1.json
-          cat batch1.json
 
       - name: Gerar lote 2
         run: |
           sleep 30
-          curl --fail-with-body --silent --show-error --retry 2 -X POST \
+          curl --fail-with-body --silent --show-error -X POST \
             -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
-            "${{ vars.APP_URL }}/api/cron/content?topics=2&perTopic=5" \
+            "${{ vars.APP_URL }}/api/cron/content?topics=1&perTopic=2" \
             --max-time 55 > batch2.json
           grep -q '"ok":true' batch2.json
-          cat batch2.json
 
       - name: Resumo
+        if: always()
         run: |
           echo "### Geração noturna" >> $GITHUB_STEP_SUMMARY
           echo '```json' >> $GITHUB_STEP_SUMMARY
-          cat batch1.json batch2.json >> $GITHUB_STEP_SUMMARY
+          for batch in batch1.json batch2.json; do
+            if [ -s "$batch" ] && jq -e 'type == "object"' "$batch" >/dev/null 2>&1; then
+              jq '{ok, error, batches: [.batches[]? | {topic, generated, validated, error}]}' "$batch" >> "$GITHUB_STEP_SUMMARY"
+            else
+              printf '%s: sem resposta JSON\n' "$batch" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
           echo '```' >> $GITHUB_STEP_SUMMARY

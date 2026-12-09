@@ -34,6 +34,7 @@ export class OpenAiCompatibleProvider implements LLMProvider {
       `${this.baseUrl}/chat/completions`,
       {
         method: "POST",
+        signal: request.signal,
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${this.apiKey}`,

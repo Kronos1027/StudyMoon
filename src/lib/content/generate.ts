@@ -23,6 +23,7 @@ export interface GenerationStats {
   topic: string;
   generated: number;
   validated: number;
+  error?: "generation_failed" | "question_write_failed" | "draft_write_failed" | "verification_failed" | "batch_deadline";
   rejected: Array<{ reason: string; detail?: string }>;
 }
 
@@ -38,7 +39,9 @@ export interface GenerationStats {
 export async function generateBatchForTopic(
   topicId: string,
   count: number,
+  signal?: AbortSignal,
 ): Promise<GenerationStats> {
+  signal?.throwIfAborted();
   const admin = getSupabaseAdmin();
   if (!admin) throw new Error("admin client unavailable");
 
@@ -49,18 +52,21 @@ export async function generateBatchForTopic(
     rejected: [],
   };
 
-  const { data: topic } = await admin
+  const topicQuery = admin
     .from("topics")
     .select("id, slug, name, description, level, area_id")
-    .eq("id", topicId)
-    .single();
-  if (!topic) throw new Error("topic not found");
+    .eq("id", topicId);
+  setDeadline(topicQuery, signal);
+  const { data: topic, error: topicReadError } = await topicQuery.single();
+  if (topicReadError || !topic) throw new Error("topic not found");
 
-  const { data: area } = await admin
+  const areaQuery = admin
     .from("areas")
     .select("name")
-    .eq("id", topic.area_id)
-    .single();
+    .eq("id", topic.area_id);
+  setDeadline(areaQuery, signal);
+  const { data: area, error: areaReadError } = await areaQuery.single();
+  if (areaReadError) throw new Error("area_read_failed");
 
   const level =
     topic.level === 1 ? "básico" : topic.level === 2 ? "intermediário" : "avançado";
@@ -79,23 +85,40 @@ export async function generateBatchForTopic(
   let questions: AiQuestion[] = [];
   try {
     const response = await routeLlm(
-      { messages, json: true, temperature: 0.85, timeoutMs: 55_000, maxTokens: 8192 },
-      { retries: 1 },
+      { messages, json: true, temperature: 0.85, timeoutMs: 14_000, maxTokens: 8192, signal },
+      { retries: 0 },
     );
     const parsed = JSON.parse(extractJsonText(response.text)) as {
       questions?: unknown[];
     };
-    questions = (parsed.questions ?? []).map((q) =>
+    if (!Array.isArray(parsed.questions) || parsed.questions.length === 0) {
+      throw new Error("empty question batch");
+    }
+    questions = parsed.questions.slice(0, count).map((q) =>
       aiQuestionSchema.parse({ ...(q as object), topic_slug: topic.slug }),
     );
-  } catch (err) {
-    stats.rejected.push({ reason: "geração falhou", detail: (err as Error).message });
+  } catch {
+    stats.error = signal?.aborted ? "batch_deadline" : "generation_failed";
+    stats.rejected.push({ reason: "geração falhou" });
     return stats;
   }
   stats.generated = questions.length;
 
+  const saveDraft = async (question: AiQuestion, reason: string) => {
+    if (signal?.aborted) {
+      stats.error = "batch_deadline";
+      return;
+    }
+    const { error } = await insertDraft(admin, topic.id, question, reason, signal);
+    if (error) stats.error = signal?.aborted ? "batch_deadline" : "draft_write_failed";
+  };
+
   // ---- 3. Validate each question --------------------------------------------
   for (const question of questions) {
+    if (signal?.aborted) {
+      stats.error = "batch_deadline";
+      break;
+    }
     const topicSlugFixed = { ...question, topic_slug: topic.slug };
 
     // (0) Subtópico: deve existir no TÓPICO da questão; senão vira null
@@ -114,7 +137,7 @@ export async function generateBatchForTopic(
     const format = validateQuestionFormat(topicSlugFixed);
     if (!format.ok) {
       stats.rejected.push({ reason: "formato", detail: format.errors.join("; ") });
-      await insertDraft(admin, topic.id, topicSlugFixed, `formato: ${format.errors.join("; ")}`);
+      await saveDraft(topicSlugFixed, `formato: ${format.errors.join("; ")}`);
       continue;
     }
 
@@ -129,9 +152,7 @@ export async function generateBatchForTopic(
             reason: "verificação numérica",
             detail: `${expression} = ${String(computed)} != ${result}`,
           });
-          await insertDraft(
-            admin,
-            topic.id,
+          await saveDraft(
             topicSlugFixed,
             `numérico: ${expression} deu ${String(computed)}`,
           );
@@ -139,7 +160,7 @@ export async function generateBatchForTopic(
         }
       } catch {
         stats.rejected.push({ reason: "numérico inválido (mathjs)" });
-        await insertDraft(admin, topic.id, topicSlugFixed, "mathjs não avaliou");
+        await saveDraft(topicSlugFixed, "mathjs não avaliou");
         continue;
       }
     }
@@ -152,8 +173,8 @@ export async function generateBatchForTopic(
     });
     try {
       const solve = await routeLlm(
-        { messages: solveMessages, json: true, temperature: 0.1, timeoutMs: 30_000 },
-        { retries: 1 },
+        { messages: solveMessages, json: true, temperature: 0.1, timeoutMs: 8_000, signal },
+        { retries: 0 },
       );
       const solved = blindSolveSchema.parse(extractJson(solve.text));
       if (solved.answer_key !== topicSlugFixed.answer_key) {
@@ -161,17 +182,16 @@ export async function generateBatchForTopic(
           reason: "gabarito divergente no cego",
           detail: `modelo resolveu ${solved.answer_key}, gabarito ${topicSlugFixed.answer_key}`,
         });
-        await insertDraft(
-          admin,
-          topic.id,
+        await saveDraft(
           topicSlugFixed,
           `cego: modelo respondeu ${solved.answer_key}`,
         );
         continue;
       }
-    } catch (err) {
-      stats.rejected.push({ reason: "blind solve falhou", detail: (err as Error).message });
-      await insertDraft(admin, topic.id, topicSlugFixed, "blind solve erro");
+    } catch {
+      stats.error ??= "verification_failed";
+      stats.rejected.push({ reason: "blind solve falhou" });
+      await saveDraft(topicSlugFixed, "blind solve erro");
       continue;
     }
 
@@ -188,7 +208,11 @@ export async function generateBatchForTopic(
     }
 
     // ---- 4. Publish ---------------------------------------------------------
-    await admin.from("questions").insert({
+    if (signal?.aborted) {
+      stats.error = "batch_deadline";
+      break;
+    }
+    const write = admin.from("questions").insert({
       topic_id: topic.id,
       difficulty: topicSlugFixed.difficulty,
       context_md: topicSlugFixed.context_md ?? null,
@@ -207,6 +231,12 @@ export async function generateBatchForTopic(
       numeric_check: Boolean(topicSlugFixed.numeric_check),
       numeric_expr: topicSlugFixed.numeric_check ?? null,
     });
+    setDeadline(write, signal);
+    const { error: writeError } = await write;
+    if (writeError) {
+      stats.error = signal?.aborted ? "batch_deadline" : "question_write_failed";
+      break;
+    }
     stats.validated += 1;
   }
 
@@ -219,20 +249,27 @@ export async function generateBatchForTopic(
 export async function selectTopicsForGeneration(
   batchSize: number,
   minPerTopic: number,
+  signal?: AbortSignal,
 ): Promise<Array<{ topic_id: string; deficit: number }>> {
   const admin = getSupabaseAdmin();
-  if (!admin) return [];
+  if (!admin) throw new Error("db_not_configured");
 
-  const { data: topics } = await admin
+  const topicsQuery = admin
     .from("topics")
     .select("id")
     .not("parent_id", "is", null);
-  if (!topics) return [];
+  setDeadline(topicsQuery, signal);
+  const { data: topics, error: topicsError } = await topicsQuery;
+  if (topicsError || !topics) throw new Error("topics_read_failed");
+  if (!topics.length) return [];
 
-  const { data: counts } = await admin
+  const countsQuery = admin
     .from("questions")
     .select("topic_id, status")
     .in("topic_id", topics.map((t) => t.id));
+  setDeadline(countsQuery, signal);
+  const { data: counts, error: countsError } = await countsQuery;
+  if (countsError || !counts) throw new Error("question_counts_failed");
 
   const validatedByTopic = new Map<string, number>();
   for (const row of counts ?? []) {
@@ -256,8 +293,9 @@ async function insertDraft(
   topicId: string,
   question: AiQuestion,
   reason: string,
+  signal?: AbortSignal,
 ) {
-  await admin.from("questions").insert({
+  const write = admin.from("questions").insert({
     topic_id: topicId,
     difficulty: question.difficulty,
     context_md: question.context_md ?? null,
@@ -273,6 +311,12 @@ async function insertDraft(
     origin: "ai",
     review_note: reason,
   });
+  setDeadline(write, signal);
+  return write;
+}
+
+function setDeadline(query: { abortSignal(signal: AbortSignal): unknown }, signal?: AbortSignal) {
+  if (signal) query.abortSignal(signal);
 }
 
 function extractJsonText(text: string): string {
